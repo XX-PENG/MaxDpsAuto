@@ -1,0 +1,9 @@
+.DS_Store
+*.zip
+*.bak
+*.lua.bak
+
+MaxDps/
+MaxDps_*/
+Libs/
+SavedVariables/
