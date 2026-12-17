@@ -4,7 +4,7 @@
 local here = ((arg and arg[0]) or ""):match("^(.*)/[^/]*$") or "."
 local dir = (arg and arg[1]) or (here .. "/..")
 local combat = false
-local log, unknown, objects, tickers, events = {}, {}, {}, {}, {}
+local log, unknown, objects, tickers, events, afterQueue = {}, {}, {}, {}, {}, {}
 local binds = {}
 
 local function out(fmt, ...)
@@ -49,8 +49,9 @@ local function secureGuard(o, key, raw)
 end
 
 function makeObject(kind, name, parent, template)
-	local o = { kind = kind, name = name or "", parent = parent, template = template, shown = true,
-		scripts = {}, attrs = {}, points = {}, rows = {}, fired = {}, w = 100, h = 20 }
+	local o = { kind = kind, name = name or "", parent = parent, template = template, shown = true, layouted = 0,
+		scripts = {}, attrs = {}, points = {}, rows = {}, fired = {}, w = 100, h = 20,
+		mouse = (kind == "Button"), level = 1 }
 
 	o.IsShown = function(_) return o.shown end
 	o.IsVisible = o.IsShown
@@ -66,8 +67,24 @@ function makeObject(kind, name, parent, template)
 	o.SetHeight = function(_, h) o.h = h end
 	o.GetWidth = function(_) return o.w end
 	o.GetHeight = function(_) return o.h end
-	o.GetCenter = function(_) return 960, 540 end
+	o.GetCenter = function(_)
+		local p = o.points[#o.points]
+		local x, y = 0, 0
+		if p then x, y = p[4] or 0, p[5] or 0 end
+		return 960 + x, 540 + y
+	end
 	o.GetEffectiveScale = function(_) return 1 end
+	o.GetFrameStrata = function(_) return o.strata or "MEDIUM" end
+	o.GetRect = function(_) return 0, 0, o.w, o.h end
+	o.IsMovable = function(_) return o.movable end
+	o.GetFrameLevel = function(_) return o.level or 1 end
+	o.SetFrameLevel = function(_, v) o.level = v end
+	o.RegisterForClicks = function(_, ...)
+		o.clicks = {}
+		for i = 1, select("#", ...) do o.clicks[select(i, ...)] = true end
+	end
+	o.IsAnyUp = function(_) return o.clicks and o.clicks.AnyUp end
+	o.SetMovable = function(_, v) o.movable = v end
 	o.CreateTexture = function(_) return makeObject("Texture", nil, o) end
 	o.CreateFontString = function(_) return makeObject("FontString", nil, o) end
 	o.SetScript = function(_, handler, fn) o.scripts[handler] = fn end
@@ -81,7 +98,10 @@ function makeObject(kind, name, parent, template)
 	o.Hide = function(_) o.shown = false end
 	o.EnableMouse = function(_, on) o.mouse = on and true or false end
 	o.IsMouseEnabled = function(_) return o.mouse end
-	o.SetChecked = function(_, v) o.checked = v and true or false end
+	o.SetChecked = function(_, v, internal)
+		o.checked = v and true or false
+		if not internal and o.OnValueChanged then o:OnValueChanged(o.checked) end
+	end
 	o.GetChecked = function(_) return o.checked end
 	o.SetValue = function(_, v) o.value = v end
 	o.GetValue = function(_) return o.value end
@@ -91,9 +111,14 @@ function makeObject(kind, name, parent, template)
 	o.SetVertexColor = function(_) end
 	o.GetStringWidth = function(_) return 80 end
 	o.HasFocus = function(_) return false end
+	o.IsMouseOver = function(_) return false end
+	o.GetDebugRegion = function(_) return o.name end
 	o.DoLayout = function(_) o.layouted = (o.layouted or 0) + 1 end
 	o.SetMinMaxValues = function(_, min, max) o.min, o.max = min, max end
-	o.SetFrameStrata = function(_, s) o.strata = s end
+	o.SetFrameStrata = function(_, s)
+		if s == "OVERLAY" then error("bad argument #1 to 'SetFrameStrata' (Usage: self:SetFrameStrata(strata))") end
+		o.strata = s
+	end
 	o.SetValueStep = function(_, step) o.step = step end
 	o.SetPrecision = function(_) end
 	o.AddRow = function(_, cfg)
@@ -123,11 +148,15 @@ function makeObject(kind, name, parent, template)
 	end })
 end
 
+local byName = {}
 function CreateFrame(kind, name, parent, template)
 	if combat and template and template:find("Secure") then
 		error("secure frame created during combat lockdown")
 	end
+	-- 真实客户端会复用同名全局帧
+	if name and byName[name] then return byName[name] end
 	local o = makeObject(kind, name, parent, template)
+	if name then byName[name] = o end
 	objects[#objects + 1] = o
 	events[#events + 1] = o
 	return o
@@ -143,6 +172,17 @@ SettingsPanel = makeObject("Frame", "SettingsPanel", UIParent)
 function InCombatLockdown() return combat end
 
 C_Timer = {
+	After = function(_, fn)
+		local t = { fn = fn }
+		function t:Cancel() t.cancelled = true end
+		return t
+	end,
+	After = function(_, fn)
+		local t = { fn = fn }
+		function t:Cancel() t.cancelled = true end
+		afterQueue[#afterQueue + 1] = t
+		return t
+	end,
 	NewTicker = function(delay, fn)
 		local t = { delay = delay, fn = fn }
 		function t:Cancel() t.cancelled = true end
@@ -172,9 +212,12 @@ end
 
 local bound = { W = "MOVEFORWARD", ["1"] = "CLICK ActionButton1:LeftButton" }
 function GetBindingKey(key) return bound[key] end
+function GetOverrideBindingAction(key) return binds[key] and ("CLICK " .. binds[key]) end
+date = function() return "00:00:00" end
+function GetCVar() return "0" end
 function GetBindingText(action) return action == "MOVEFORWARD" and "向前移动" or action end
-function MouseIsOver() return false end
 function GetCursorPosition() return 1100, 700 end
+GetMouseFoci = function() return { UIParent } end
 function GetSpellInfo(id) return "技能" .. id, 1, 1 end
 function GetSpellTexture(id) return "Interface\\ICONS\\Spell_" .. id end
 function UnitName() return "阿宝" end
@@ -263,6 +306,11 @@ local function fire(event, arg1)
 		if o.fired[event] and o.scripts.OnEvent then o.scripts.OnEvent(o, event, arg1) end
 	end
 end
+local function runAfter()
+	for _, t in ipairs(afterQueue) do
+		if not t.cancelled then t.fn() end
+	end
+end
 local function tick()
 	for _, t in ipairs(tickers) do
 		if not t.cancelled then t.fn() end
@@ -295,6 +343,7 @@ end
 local function find(frameName)
 	for _, o in ipairs(objects) do if o.name == frameName then return o end end
 end
+local function proxyNow() return find("MaxDpsAutoProxy") end
 
 fire("ADDON_LOADED", "MaxDpsAuto")
 local db = ns.db
@@ -316,10 +365,13 @@ eq("minimap icon shows the recommendation",
 
 local secure = find("MaxDpsAutoButton")
 check("secure button created out of combat", secure ~= nil)
-eq("secure template kept", secure and secure.template, "SecureActionButtonTemplate")
-eq("snippet installed", secure and secure.attrs["_onstate-md"] ~= nil, true)
+check("attribute handler template present", secure and secure.template:find("SecureHandlerAttributeTemplate") ~= nil, secure and secure.template)
+check("attribute snippet installed", secure and secure.attrs["_onattribute-md-spell"] ~= nil)
+check("secure button registers clicks", secure and secure.clicks and secure.clicks.AnyUp == true)
+
+eq("type armed directly", tostring(secure.attrs["spell"]), "423944")
 eq("mouse off by default", secure and secure:IsMouseEnabled(), false)
-eq("state-md carries the spellID", secure and tostring(secure.attrs["state-md"]), "423944")
+eq("type/spell armed on the button", secure and tostring(secure.attrs["spell"]), "423944")
 eq("button anchored to UIParent center", secure and secure.points[1][1], "CENTER")
 
 eq("slash entry installed", type(SlashCmdList.MAXDPSAUTO), "function")
@@ -328,7 +380,6 @@ eq("alias installed", SLASH_MAXDPSAUTO2, "/mda")
 call("window opens", function() ns.OpenUI() end)
 call("window toggles", function() ns.ToggleUI() end)
 call("window toggles back", function() ns.ToggleUI() end)
-check("no stray unlock", not ns.IsUnlocked())
 
 
 
@@ -341,19 +392,20 @@ end
 local winFrame = findBy(function(o) return rawget(o, "title") ~= nil end)
 local captureFrame = findBy(function(o) return rawget(o, "strata") == "FULLSCREEN_DIALOG" end)
 local keyBtn = findBy(function(o) return o.kind == "Button" and type(rawget(o, "text")) == "table"
-	and rawget(o.text, "text") == "未设置" end)
+	and tostring(rawget(o.text, "text")):find("未设置") end)
 local interval = findBy(function(o) return rawget(o, "min") == 0.01 end)
-local xSlider = findBy(function(o) return rawget(o, "min") == -1500 end)
 local onBox = findBy(function(o) return rawget(o, "label") == "启用一键施放" end)
 local miniBox = findBy(function(o) return rawget(o, "label") == "小地图图标" end)
-local unlockBox = findBy(function(o) return rawget(o, "label") == "解锁后可直接拖动按钮" end)
 
 check("window built", winFrame ~= nil)
 check("rows laid out", winFrame and #winFrame.rows >= 10, winFrame and #winFrame.rows)
 check("capture pane exists", captureFrame ~= nil)
+check("capture pane is a Button so clicks cancel it", captureFrame and captureFrame.kind == "Button")
 check("key button exists", keyBtn ~= nil)
-check("sliders exist", interval ~= nil and xSlider ~= nil)
-check("checkboxes exist", onBox and miniBox and unlockBox)
+check("interval slider exists", interval ~= nil)
+check("checkboxes exist", onBox and miniBox)
+check("no coordinate sliders left in the panel", findBy(function(o) return rawget(o, "min") == -1500 end) == nil)
+check("no unlock checkbox left in the panel", findBy(function(o) return tostring(rawget(o, "label")):find("解锁") end) == nil)
 
 db.key = nil
 keyBtn.scripts.OnClick(keyBtn)
@@ -378,9 +430,6 @@ eq("escape closes the pane", captureFrame:IsShown(), false)
 
 interval.OnValueChanged(interval, 0.3)
 eq("interval slider writes db", db.interval, 0.3)
-xSlider.OnValueChanged(xSlider, -77)
-eq("position slider writes db", db.x, -77)
-eq("position slider moves the button", secure.points[#secure.points][4], -77)
 onBox.OnValueChanged(onBox, false)
 eq("enable checkbox turns it off", db.enabled, false)
 eq("button hidden out of combat", secure:IsShown(), false)
@@ -390,16 +439,12 @@ miniBox.OnValueChanged(miniBox, false)
 eq("minimap checkbox hides the icon", mini:IsShown(), false)
 miniBox.OnValueChanged(miniBox, true)
 eq("minimap checkbox brings it back", mini:IsShown(), true)
-unlockBox.OnValueChanged(unlockBox, true)
-eq("unlock checkbox arms dragging", secure:IsMouseEnabled(), true)
-unlockBox.OnValueChanged(unlockBox, false)
-eq("lock checkbox disarms it", secure:IsMouseEnabled(), false)
+eq("drag proxy rides along while enabled", proxyNow():IsShown(), true)
+eq("drag proxy takes the mouse", proxyNow():IsMouseEnabled(), true)
+eq("secure frame never takes the mouse", secure:IsMouseEnabled(), false)
 slash("interval 0.4")
 winFrame.scripts.OnUpdate(winFrame, 0.3)
 eq("polled refresh catches slash changes", interval.value, 0.4)
-slash("point 30 -40")
-winFrame.scripts.OnUpdate(winFrame, 0.3)
-eq("polled refresh catches the position", xSlider.value, 30)
 
 keyBtn.scripts.OnClick(keyBtn)
 winFrame.scripts.OnHide(winFrame)
@@ -410,7 +455,13 @@ secure.points = { { "CENTER", UIParent, "CENTER", 0, -170 } }
 
 MaxDps.Spell = 31884
 tick()
-eq("polling follows MaxDps", tostring(secure.attrs["state-md"]), "31884")
+runAfter()
+eq("polling follows MaxDps", tostring(secure.attrs["spell"]), "31884")
+check("state change leaves a trace", type(db.trace) == "table" and #db.trace >= 1)
+secure.scripts.OnClick(secure, "LeftButton")
+check("click on the button leaves a trace", db.trace[#db.trace]:find("收到按键") ~= nil, db.trace[#db.trace])
+runAfter()
+check("delayed recheck leaves a trace", db.trace[#db.trace]:find("复核") ~= nil, db.trace[#db.trace])
 eq("minimap icon follows too", mini.icon.texture, "Interface\\ICONS\\Spell_31884")
 
 slash("bind ctrl-1")
@@ -426,37 +477,40 @@ eq("x stored", db.x, 12)
 eq("y stored", db.y, -300)
 eq("anchor offset applied", secure.points[#secure.points][4], 12)
 
-secure.points = { { "CENTER", UIParent, "CENTER", 12, -300 } }
-secure.scripts.OnDragStop(secure)
-secure.points = { { "CENTER", UIParent, "CENTER", 44, -260 } }
-secure.scripts.OnDragStop(secure)
+local dragProxy = proxyNow()
+check("drag proxy exists for dragging", dragProxy ~= nil)
+dragProxy.points = { { "CENTER", UIParent, "CENTER", 44, -260 } }
+dragProxy.scripts.OnDragStop(dragProxy)
 eq("drag writes the offset back", db.x, 44)
-eq("drag re-anchors cleanly", secure.points[#secure.points][4], 44)
+eq("proxy rides on the button anchor", dragProxy.points[#dragProxy.points][2], secure)
+eq("drag moves the secure button along", secure.points[#secure.points][4], 44)
 
-call("unlock out of combat", function() check("unlock allowed", ns.SetUnlocked(true) == true) end)
-eq("mouse on while unlocked", secure:IsMouseEnabled(), true)
-eq("unlocked button stops casting", tostring(secure.attrs["state-md"]), "0")
-call("lock again", function() ns.SetUnlocked(false) end)
-eq("mouse off after lock", secure:IsMouseEnabled(), false)
-eq("locked button re-arms", tostring(secure.attrs["state-md"]), "31884")
+eq("proxy visible without any unlock step", proxyNow():IsShown(), true)
+eq("button keeps casting while draggable", tostring(secure.attrs["spell"]), "31884")
 
 combat = true
+fire("PLAYER_REGEN_DISABLED")
+eq("drag handle withdrawn during combat", proxyNow():IsShown(), false)
 call("Enable in combat defers", function() ns.Enable() end)
-local unlockedInCombat = select(2, pcall(ns.SetUnlocked, true))
-eq("unlock refused in combat", unlockedInCombat, false)
 call("SetPosition in combat defers", function() ns.SetPosition(200, 200) end)
 eq("position remembered", db.x, 200)
 eq("anchor untouched in combat", secure.points[#secure.points][4], 44)
 call("Disable in combat disarms safely", function() ns.Disable() end)
-eq("state-md cleared immediately", tostring(secure.attrs["state-md"]), "0")
+eq("type cleared immediately", tostring(secure.attrs["type"]), "nil")
 eq("still visible in combat (hide is protected)", secure:IsShown(), true)
 combat = false
 fire("PLAYER_REGEN_ENABLED")
 eq("deferred point applied on regen", secure.points[#secure.points][4], 200)
+
 eq("disabled button hidden after regen", secure:IsShown(), false)
 
+call("debug command runs", function() slash("debug") end)
+check("debug report stored in db", type(db.debug) == "table" and #db.debug >= 3, db.debug and #db.debug)
 call("re-enable", function() ns.Enable() end)
 eq("button visible again", secure:IsShown(), true)
+eq("drag handle returns with the button", proxyNow():IsShown(), true)
+check("drag proxy fell back to a usable strata", proxyNow().strata == "DIALOG", tostring(proxyNow().strata))
+eq("drag proxy is movable", proxyNow():IsMovable(), true)
 eq("binding re-applied", binds["CTRL-1"], "MaxDpsAutoButton:LeftButton")
 
 db.minimap = false

@@ -35,8 +35,7 @@ end
 
 local function Summary()
 	local on, key, interval = Fields(false)
-	return ("%s | 按键 %s | 轮询 %ss%s"):format(on, key, tostring(interval),
-		ns.IsUnlocked() and " | cffffc000位置解锁中|r" or "")
+	return ("%s | 按键 %s | 轮询 %ss"):format(on, key, tostring(interval))
 end
 
 local function Plain()
@@ -78,6 +77,10 @@ local function StopCapture()
 	if not capture then
 		return
 	end
+	if capture.timeout then
+		capture.timeout:Cancel()
+		capture.timeout = nil
+	end
 	held = nil
 	w.capturing = false
 	capture:Hide()
@@ -118,6 +121,8 @@ local function StartCapture()
 	capture:EnableMouseWheel(true)
 	capture:SetPropagateKeyboardInput(false)
 	capture:RegisterForClicks("AnyUp")
+	-- 键盘被这层接管了，15s 没人按键就自己退回去，别把界面锁死
+	capture.timeout = C_Timer.After(15, StopCapture)
 	capture:SetScript("OnKeyDown", function(_, key)
 		local mod = MODIFIERS[key]
 		if mod then
@@ -149,7 +154,17 @@ local function StartCapture()
 		Capture(delta > 0 and "MOUSEWHEELUP" or "MOUSEWHEELDOWN")
 	end)
 	w.keyBtn.text:SetText("|cffffc000请按键…|r")
-	w.hint:SetText("|cff808080按一个键（可带 Ctrl/Alt/Shift），滚轮和鼠标侧键也行；右键或 ESC 取消|r")
+	w.hint:SetText("|cffffc000屏幕已接管：按一个键（可带 Ctrl/Alt/Shift），滚轮和鼠标侧键都行；点任意处或 ESC 取消|r")
+end
+
+-- 无限服上 MouseIsOver 这个全局不可靠（QuestieCompat 里注明它指向已移除的内部实现），
+-- 用帧方法 IsMouseOver，再叠一层输入框焦点判断
+local function Busy(widget)
+	if widget.IsMouseOver and widget:IsMouseOver() then
+		return true
+	end
+	local box = widget.editBox
+	return box and box.HasFocus and box:HasFocus() or false
 end
 
 ------------------------------------------------------------------------ 刷新
@@ -165,15 +180,9 @@ Refresh = function()
 	w.summary:SetText(Summary())
 	w.enabled:SetChecked(db.enabled and true or false)
 	w.minimap:SetChecked(db.minimap and true or false)
-	-- 手正按在滑杆/输入框上时别抢回去
-	if not MouseIsOver(w.interval) then
+	-- 手正按在滑杆或输入框里时别把值抢回去
+	if not Busy(w.interval) then
 		w.interval:SetValue(db.interval)
-	end
-	if not MouseIsOver(w.x) then
-		w.x:SetValue(db.x)
-	end
-	if not MouseIsOver(w.y) then
-		w.y:SetValue(db.y)
 	end
 
 	if not w.capturing then
@@ -182,13 +191,6 @@ Refresh = function()
 			or "|cff808080点按键框后按一个键即可绑定；组合键先按住修饰键再按主键|r")
 	end
 
-	if InCombatLockdown() then
-		w.unlock:Disable()
-		w.unlock:SetChecked(false)
-	else
-		w.unlock:Enable()
-		w.unlock:SetChecked(ns.IsUnlocked() and true or false)
-	end
 	if treeStatus then
 		treeStatus:SetText(Plain())
 	end
@@ -213,19 +215,24 @@ end
 
 local function Build()
 	local db = ns.db
-	win = StdUi:Window(nil, 486, 430, "|cff8ee5ffMaxDpsAuto|r 设置")
-	win:SetFrameStrata("DIALOG")
+	win = StdUi:Window(nil, 486, 384, "|cff8ee5ffMaxDpsAuto|r 设置")
+	ns.SetStrata(win, "DIALOG", "HIGH")
 	win:SetToplevel(true)
 	win:SetPoint("CENTER", UIParent, "CENTER", 0, 60)
+	-- StdUi:Window 建出来就是显示的，先藏起来，否则首次 Show 不触发 OnShow、排版不跑
+	win:Hide()
 	StdUi:EasyLayout(win, {
 		padding = { top = 42, bottom = 10, left = 18, right = 18 },
 		gutter = 9,
 	})
 
 	w = {}
-	capture = CreateFrame("Frame", nil, win)
+	capture = CreateFrame("Button", nil, win)
 	capture:SetAllPoints(UIParent)
-	capture:SetFrameStrata("FULLSCREEN_DIALOG")
+	ns.SetStrata(capture, "FULLSCREEN_DIALOG", "DIALOG", "HIGH")
+	local dim = capture:CreateTexture(nil, "BACKGROUND")
+	dim:SetColorTexture(0, 0, 0, 0.55)
+	dim:SetAllPoints()
 	capture:Hide()
 
 	w.rec = StdUi:Label(win, "", 13)
@@ -238,12 +245,11 @@ local function Build()
 	w.hint = StdUi:Label(win, "", 11)
 	w.intervalHead = StdUi:Header(win, "轮询间隔（秒）", 13)
 	w.interval = StdUi:SliderWithBox(win, 230, 44, db.interval, 0.01, 1)
-	w.positionHead = StdUi:Header(win, "按钮位置（相对屏幕中心）", 13)
-	w.x = StdUi:SliderWithBox(win, 200, 44, db.x, -1500, 1500)
-	w.y = StdUi:SliderWithBox(win, 200, 44, db.y, -1500, 1500)
-	w.unlock = StdUi:Checkbox(win, "解锁后可直接拖动按钮", 230, 22)
-	w.center = StdUi:Button(win, 96, 22, "回到屏幕中心")
-	w.reset = StdUi:Button(win, 90, 22, "恢复默认")
+	w.positionHead = StdUi:Header(win, "按钮位置", 13)
+	w.dragTip = StdUi:Label(win,
+		"|cff808080鼠标移到屏幕中间的方块上会出现黄框，按住拖到任意位置即可，位置自动记住。\n"
+		.. "战斗中安全帧挪不动，把手会收起来，脱战再拖|r", 11)
+	w.reset = StdUi:Button(win, 110, 22, "恢复默认设置")
 
 	w.enabled.OnValueChanged = function(_, flag)
 		if syncing then
@@ -272,24 +278,6 @@ local function Build()
 			ns.SetInterval(value, true)
 		end
 	end
-	w.x.OnValueChanged = function(_, value)
-		if not syncing then
-			ns.SetPosition(value, db.y, true)
-		end
-	end
-	w.y.OnValueChanged = function(_, value)
-		if not syncing then
-			ns.SetPosition(db.x, value, true)
-		end
-	end
-	w.unlock.OnValueChanged = function(_, flag)
-		if not syncing then
-			ns.SetUnlocked(flag)
-		end
-	end
-	w.center:SetScript("OnClick", function()
-		ns.SetPosition(0, 0, true)
-	end)
 	w.reset:SetScript("OnClick", function()
 		ns.Reset()
 	end)
@@ -298,10 +286,6 @@ local function Build()
 	w.interval:SetValueStep(0.01)
 	w.interval.leftLabel:SetText("0.01")
 	w.interval.rightLabel:SetText("1")
-	w.x.leftLabel:SetText("-1500")
-	w.x.rightLabel:SetText("1500")
-	w.y.leftLabel:SetText("-1500")
-	w.y.rightLabel:SetText("1500")
 
 	local dps = ns.MaxDpsInterval()
 	w.note = StdUi:Label(win, dps
@@ -317,15 +301,15 @@ local function Build()
 	Row():AddElement(w.intervalHead, { column = 12 })
 	Row(12):AddElements(w.interval, w.note, { column = "even" })
 	Row():AddElement(w.positionHead, { column = 12 })
-	Row():AddElements(w.x, w.y, { column = "even" })
-	Row():AddElements(w.unlock, w.center, w.reset, { column = "even" })
+	Row(12):AddElement(w.dragTip, { column = 12 })
+	Row():AddElement(w.reset, { column = 4 })
 
 	local elapsed = 0
 	win:SetScript("OnShow", function(self)
 		self:DoLayout()
 		Refresh()
 	end)
-	-- 斜杠命令、小地图右键、拖动按钮都会改 db，轮询一下比到处挂回调省事
+	-- 斜杠命令、小地图右键、拖黄框都会改 db，轮询一下比到处挂回调省事
 	win:SetScript("OnUpdate", function(_, elapsed2)
 		elapsed = elapsed + elapsed2
 		if elapsed >= 0.25 then
@@ -333,14 +317,16 @@ local function Build()
 			Refresh()
 		end
 	end)
-	-- 关窗顺手锁回安全按钮，屏幕上不留一个可点可拖的施法位
+	-- 首建即排版一次，不等 OnShow
+	win:DoLayout()
+	Refresh()
+
+	-- 关窗顺手停掉按键捕获、收回黄框，别把输入锁住
 	win:SetScript("OnHide", function()
 		if capture:IsShown() then
 			StopCapture()
 		end
-		if ns.IsUnlocked() then
-			ns.SetUnlocked(false, true)
-		end
+
 	end)
 end
 
@@ -396,7 +382,7 @@ end
 local function MiniMake()
 	mini = CreateFrame("Button", "MaxDpsAutoMinimapButton", Minimap)
 	mini:SetSize(31, 31)
-	mini:SetFrameStrata("MEDIUM")
+	ns.SetStrata(mini, "MEDIUM", "DIALOG")
 	mini:SetFrameLevel(8)
 	mini:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
 

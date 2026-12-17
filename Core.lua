@@ -2,10 +2,10 @@ local ADDON_NAME, ns = ...
 
 ns.BUTTON_NAME = "MaxDpsAutoButton"
 
--- state-md is the only attribute this addon may rewrite while combat lockdown holds;
--- the snippet runs in the secure environment and owns type/spell.
+-- 最后一条合规路子：属性 handler 监听普通自定义属性 md-spell，在安全环境里翻译成 type/spell。
+-- snippet 参数是 (self, name, value)。
 local SNIPPET = [[
-local id = tonumber(tostring(newvalue))
+local id = tonumber(tostring(value))
 if id and id > 0 then
 	self:SetAttribute("type", "spell")
 	self:SetAttribute("spell", id)
@@ -27,10 +27,22 @@ ns.defaults = {
 
 local db
 local button
+local proxy
 local ticker
 local pushed
-local unlocked
 local pending = {}
+
+-- 这个客户端不接受 "OVERLAY"（报 bad argument #1），逐个候选试到能用为止
+local function SetStrata(f, ...)
+	for i = 1, select("#", ...) do
+		local strata = select(i, ...)
+		if strata and pcall(f.SetFrameStrata, f, strata) then
+			return strata
+		end
+	end
+	return nil
+end
+ns.SetStrata = SetStrata
 
 local function Say(text)
 	print("|cff8ee5ffMaxDpsAuto|r: " .. text)
@@ -97,27 +109,54 @@ local function Sync()
 	if not button then
 		return
 	end
-	-- 解锁定位时不推技能：按钮上多点一下就会误施法，清空图标正好表示"在调位置"
-	local spell
-	if not unlocked then
-		spell = ns.Spell()
-	end
+	local spell = ns.Spell()
 	if spell == pushed then
 		return
 	end
 	pushed = spell
 
-	button:SetAttribute("state-md", spell and tostring(spell) or "0")
+	-- 先试直写（脱战时必定生效），再写自定义属性交给 snippet 翻译
 	if spell then
+		button:SetAttribute("type", "spell")
+		button:SetAttribute("spell", spell)
 		button.icon:SetTexture(SpellTexture(spell))
 		button.icon:Show()
 	else
+		button:SetAttribute("type", nil)
+		button:SetAttribute("spell", nil)
 		button.icon:Hide()
 	end
+	button:SetAttribute("md-spell", spell and tostring(spell) or "0")
+	ns.Record(spell)
 	if ns.OnSync then
 		ns.OnSync(spell)
 	end
 end
+-- 留最近 24 条状态变化，事后能从 SavedVariables 直接看战斗中到底有没有接上
+local function Stamp(text)
+	if not db then
+		return
+	end
+	local trace = db.trace or {}
+	db.trace = trace
+	trace[#trace + 1] = ("%s %s | type=%s spell=%s md=%s 战斗=%s")
+		:format(date("%H:%M:%S"), text, tostring(button and button:GetAttribute("type")),
+			tostring(button and button:GetAttribute("spell")),
+			tostring(button and button:GetAttribute("md-spell")), tostring(InCombatLockdown()))
+	while #trace > 24 do
+		table.remove(trace, 1)
+	end
+end
+
+function ns.Record(spell)
+	if not db then
+		return
+	end
+	Stamp("推入 " .. tostring(spell or 0))
+	-- 同一帧回读可能拿不到最终值，隔 0.5s 再看一次
+	C_Timer.After(0.5, function() Stamp("复核") end)
+end
+
 local function Bind()
 	if not button then
 		return
@@ -129,11 +168,15 @@ local function Bind()
 end
 
 local function CreateButton()
-	button = CreateFrame("Button", ns.BUTTON_NAME, UIParent, "SecureActionButtonTemplate")
+	button = CreateFrame("Button", ns.BUTTON_NAME, UIParent,
+		"SecureActionButtonTemplate,SecureHandlerAttributeTemplate")
 	button:SetSize(44, 44)
 	button:SetPoint("CENTER", UIParent, "CENTER", db.x, db.y)
-	button:SetFrameStrata("MEDIUM")
+	ns.strata = SetStrata(button, "MEDIUM", Enum and Enum.FrameStrata and Enum.FrameStrata.Medium)
 	button:SetClampedToScreen(true)
+	-- 不注册点击，绑定发过来的 click 不会走安全施法逻辑，按下去什么都不发生
+	button:RegisterForClicks("AnyUp", "AnyDown")
+	-- 施法靠按键绑定，鼠标不需要落在它上面；拖动由下面的把手帧负责
 	button:EnableMouse(false)
 
 	button.bg = button:CreateTexture(nil, "BACKGROUND")
@@ -145,26 +188,123 @@ local function CreateButton()
 	button.icon:SetPoint("BOTTOMRIGHT", -3, 3)
 	button.icon:Hide()
 
-	-- 注册一次就够，鼠标开关才是解锁与否的实际闸门
-	button:RegisterForDrag("LeftButton")
-	button:SetScript("OnDragStart", function(self)
-		if unlocked then
-			self:StartMoving()
-		end
+	-- 安全帧永远不吃鼠标：定位由下面的 proxy 负责，这里只负责施法
+
+	-- 绑定发来的 click 会走到这里，能证明按键是否真的落到按钮上
+	button:SetScript("OnClick", function()
+		Stamp("收到按键")
 	end)
-	button:SetScript("OnDragStop", function(self)
-		self:StopMovingOrSizing()
-		local _, _, _, x, y = self:GetPoint()
-		if not x then
+
+	button:SetAttribute("type", nil)
+	button:SetAttribute("spell", nil)
+	button:SetAttribute("_onattribute-md-spell", SNIPPET)
+	button:SetAttribute("md-spell", "0")
+end
+
+local function Place()
+	if button then
+		button:ClearAllPoints()
+		button:SetPoint("CENTER", UIParent, "CENTER", db.x, db.y)
+	end
+	if proxy and button then
+		proxy:ClearAllPoints()
+		proxy:SetPoint("CENTER", button, "CENTER", 0, 0)
+	end
+end
+
+-- 覆盖在安全按钮上的普通帧，拖动只发生在它身上：安全帧从头到尾 EnableMouse(false)，
+-- 既不会被误点施法，也避开 secure frame 拖动在战斗锁定下的各种坑。
+local function Marked(on)
+	if proxy then
+		local a = on and 0.9 or 0
+		proxy.top:SetAlpha(a)
+		proxy.bottom:SetAlpha(a)
+		proxy.left:SetAlpha(a)
+		proxy.right:SetAlpha(a)
+		proxy.hint:SetAlpha(a)
+	end
+end
+
+-- 用几何中心反推偏移：StartMoving 之后 GetPoint 的偏移在不同客户端刷新得不一致
+local function OffsetFromCenter(f)
+	local cx, cy = f:GetCenter()
+	local px, py = UIParent:GetCenter()
+	if not (cx and px) then
+		return nil
+	end
+	local scale = f:GetEffectiveScale() / UIParent:GetEffectiveScale()
+	return (cx - px) / scale, (cy - py) / scale
+end
+
+local function CreateProxy()
+	proxy = CreateFrame("Button", "MaxDpsAutoProxy", UIParent)
+	proxy:SetSize(46, 46)
+	ns.proxyStrata = SetStrata(proxy, "OVERLAY", Enum and Enum.FrameStrata and Enum.FrameStrata.Overlay,
+		"DIALOG", "HIGH")
+	proxy:SetFrameLevel((button and button:GetFrameLevel() or 1) + 1)
+	proxy:SetClampedToScreen(true)
+	-- Lua 建的 Button 默认不吃鼠标，不显式开就既没有悬停也拖不动
+	proxy:EnableMouse(true)
+	proxy:SetMovable(true)
+	proxy:RegisterForDrag("LeftButton")
+	proxy:SetScript("OnDragStart", function(self)
+		if InCombatLockdown() then
 			return
 		end
-		db.x, db.y = x, y
-		self:ClearAllPoints()
-		self:SetPoint("CENTER", UIParent, "CENTER", x, y)
-		end)
+		Marked(true)
+		self:StartMoving()
+	end)
+	proxy:SetScript("OnDragStop", function(self)
+		self:StopMovingOrSizing()
+		local x, y = OffsetFromCenter(self)
+		if x then
+			db.x, db.y = x, y
+			Place()
+		end
+		Marked(false)
+	end)
+	proxy:SetScript("OnEnter", function() Marked(true) end)
+	proxy:SetScript("OnLeave", function() Marked(false) end)
 
-	button:SetAttribute("_onstate-md", SNIPPET)
-	button:SetAttribute("state-md", "0")
+	local edge = proxy:CreateTexture(nil, "BACKGROUND")
+	edge:SetColorTexture(1, 0.78, 0, 0.9)
+	edge:SetPoint("TOPLEFT", 0, 0)
+	edge:SetPoint("BOTTOMRIGHT", 0, -3)
+	proxy.top = edge
+	edge = proxy:CreateTexture(nil, "BACKGROUND")
+	edge:SetColorTexture(1, 0.78, 0, 0.9)
+	edge:SetPoint("BOTTOMLEFT", 0, 0)
+	edge:SetPoint("BOTTOMRIGHT", 0, 3)
+	proxy.bottom = edge
+	edge = proxy:CreateTexture(nil, "BACKGROUND")
+	edge:SetColorTexture(1, 0.78, 0, 0.9)
+	edge:SetPoint("TOPLEFT", 0, 0)
+	edge:SetPoint("BOTTOMLEFT", 3, 0)
+	proxy.left = edge
+	edge = proxy:CreateTexture(nil, "BACKGROUND")
+	edge:SetColorTexture(1, 0.78, 0, 0.9)
+	edge:SetPoint("TOPRIGHT", 0, 0)
+	edge:SetPoint("BOTTOMRIGHT", -3, 0)
+	proxy.right = edge
+
+	local hint = proxy:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	hint:SetPoint("BOTTOM", proxy, "TOP", 0, 4)
+	hint:SetText("拖动我")
+	proxy.hint = hint
+	Marked(false)
+	proxy:Hide()
+end
+
+local function ShowProxy(on)
+	if not proxy then
+		CreateProxy()
+	end
+	if on then
+		Place()
+		proxy:Show()
+	else
+		proxy:Hide()
+	end
 end
 
 local function StartTicker()
@@ -184,11 +324,8 @@ local function Arm()
 	if not button then
 		CreateButton()
 	end
-	if unlocked then
-		button:EnableMouse(true)
-		button:SetMovable(true)
-	end
 	button:Show()
+	ShowProxy(not InCombatLockdown())
 	pushed = false
 	Bind()
 	Sync()
@@ -200,6 +337,9 @@ local function Disarm()
 	end
 	pushed = nil
 	button:Hide()
+	if proxy then
+		proxy:Hide()
+	end
 	ClearOverrideBindings(button)
 end
 
@@ -222,7 +362,8 @@ function ns.Disable(quiet)
 	end
 	-- 合法：战斗中也能把按钮拆空，按下去放不出技能
 	pushed = nil
-	button:SetAttribute("state-md", "0")
+	button:SetAttribute("type", nil)
+	button:SetAttribute("spell", nil)
 	if InCombatLockdown() then
 		Say("按键要脱战才解得掉，按钮已失效，按下去不会放技能")
 	end
@@ -278,44 +419,11 @@ function ns.SetPosition(x, y, quiet)
 		Tell(quiet, ("位置已记住 %d, %d"):format(x, y))
 		return true
 	end
-	if not Defer("point", function()
-			button:ClearAllPoints()
-			button:SetPoint("CENTER", UIParent, "CENTER", db.x, db.y)
-		end) then
+	if not Defer("point", Place) then
 		Say("战斗锁定中，位置已记住，脱战生效")
 	end
 	Tell(quiet, ("按钮位置 %d, %d"):format(db.x, db.y))
 	return true
-end
-
--- 解锁 = 让安全按钮可拖，同时停掉推技能；锁回去才恢复施法。战斗中一律拒绝。
-function ns.SetUnlocked(flag, quiet)
-	if InCombatLockdown() then
-		Say("战斗锁定中，位置要脱战才解得开")
-		return false
-	end
-	unlocked = not not flag
-	if unlocked and not button then
-		CreateButton()
-	end
-	if button then
-		button:EnableMouse(unlocked)
-		button:SetMovable(unlocked)
-		button.bg:SetColorTexture(unlocked and 0.62 or 0, unlocked and 0.5 or 0, 0, 0.55)
-		if unlocked then
-			button:Show()
-		elseif not db.enabled then
-			button:Hide()
-		end
-		pushed = false
-		Sync()
-	end
-	Tell(quiet, unlocked and "按钮已解锁，直接在屏幕上拖，调好锁回来" or "按钮已锁定")
-	return true
-end
-
-function ns.IsUnlocked()
-	return unlocked
 end
 
 function ns.Reset(quiet)
@@ -323,12 +431,8 @@ function ns.Reset(quiet)
 		db[key] = ns.defaults[key]
 	end
 	db.key = nil
-	unlocked = false
 	StopTicker()
 	if button and not InCombatLockdown() then
-		button:EnableMouse(false)
-		button:SetMovable(false)
-		button.bg:SetColorTexture(0, 0, 0, 0.55)
 		ClearOverrideBindings(button)
 	end
 	if db.enabled then
@@ -366,6 +470,8 @@ local function Handle(message)
 		else
 			Say("设置界面没加载：没找到 MaxDps 自带的 StdUi")
 		end
+	elseif cmd == "debug" then
+		ns.Debug()
 	elseif cmd == "reset" then
 		ns.Reset()
 	else
@@ -390,6 +496,119 @@ function ns.Status()
 	end
 end
 
+-- 报告同时进聊天和 db.debug：db 是账号级 SavedVariables，/reload 落盘后能离线读
+local function FrameInfo(f)
+	if not f then
+		return "nil"
+	end
+	local l, b, w, h = f:GetRect()
+	return ("shown=%s mouse=%s movable=%s strata=%s level=%s rect=%s,%s %sx%s")
+		:format(tostring(f:IsShown()), tostring(f:IsMouseEnabled()), tostring(f:IsMovable()),
+			tostring(f:GetFrameStrata()), tostring(f:GetFrameLevel()),
+			tostring(l), tostring(b), tostring(w), tostring(h))
+end
+
+-- 无限服没有 GetMouseFocus，11.0 起是 GetMouseFoci 返回列表（QuestieCompat 同做法）
+local function FocusNameRaw()
+	local f
+	if GetMouseFoci then
+		f = GetMouseFoci()[1]
+	elseif GetMouseFocus then
+		f = GetMouseFocus()
+	end
+	if not f then
+		return "无（鼠标不在任何帧上）"
+	end
+	local name = (f.GetName and f:GetName()) or ""
+	if name == "" and f.GetDebugRegion then
+		name = f:GetDebugRegion() or ""
+	end
+	if name == "" then
+		name = "未命名"
+	end
+	return name .. "@" .. tostring(f:GetFrameStrata())
+end
+
+local function FocusName()
+	local ok, text = pcall(FocusNameRaw)
+	if ok then
+		return text
+	end
+	return "取焦点失败：" .. tostring(text)
+end
+
+
+-- 逐个精确调用把手初始化里用到的方法，把原始错误文本带回来
+local function Probe()
+	local out = {}
+	local probe = CreateFrame("Button", nil, UIParent)
+	local function Try(label, fn)
+		local ok, err = pcall(fn)
+		if ok then
+			out[#out + 1] = label .. "=ok"
+		else
+			out[#out + 1] = label .. "=" .. tostring(err):gsub("^.*Core.lua:%d+: ", "")
+		end
+	end
+	Try("SetSize", function() probe:SetSize(46, 46) end)
+	Try("SetFrameStrata", function() probe:SetFrameStrata("OVERLAY") end)
+	Try("SetClampedToScreen", function() probe:SetClampedToScreen(true) end)
+	Try("EnableMouse", function() probe:EnableMouse(true) end)
+	Try("SetMovable", function() probe:SetMovable(true) end)
+	Try("RegisterForDrag", function() probe:RegisterForDrag("LeftButton") end)
+	Try("SetPoint", function() probe:SetPoint("CENTER", button or UIParent, "CENTER", 0, 0) end)
+	Try("CreateTexture", function() probe:CreateTexture(nil, "BACKGROUND") end)
+	Try("CreateFontString", function() probe:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall") end)
+	Try("GetRect", function() probe:GetRect() end)
+	probe:Hide()
+	return table.concat(out, " | ")
+end
+
+-- 现场把把手拆掉重建，再读回状态：能建好就说明只是当初没建，建不好错误文本会说话
+local function Rebuild()
+	proxy = nil
+	CreateProxy()
+	ShowProxy(true)
+	return FrameInfo(proxy)
+end
+
+function ns.Debug()
+	local report = {}
+	local function Log(fmt, ...)
+		local line = fmt:format(...)
+		report[#report + 1] = line
+		Say(line)
+	end
+	db.debug = report
+	Log("按钮 %s", FrameInfo(button))
+	Log("把手 %s", FrameInfo(proxy))
+	Log("db 位置 %s, %s | 启用 %s | 战斗 %s", tostring(db.x), tostring(db.y),
+		tostring(db.enabled), tostring(InCombatLockdown()))
+	Log("属性 type=%s spell=%s", tostring(button and button:GetAttribute("type")),
+		tostring(button and button:GetAttribute("spell")))
+	Log("按键 %s | 覆盖绑定 %s | MaxDps.Spell %s(%s) | KeyDown CVar %s",
+		tostring(db.key), tostring(db.key and GetOverrideBindingAction and GetOverrideBindingAction(db.key, true)),
+		tostring(MaxDps and MaxDps.Spell), type(MaxDps and MaxDps.Spell),
+		tostring(GetCVar and GetCVar("ActionButtonUseKeyDown")))
+	Log("探测 %s", Probe())
+	Log("重建后 %s", select(2, pcall(Rebuild)) or "重建抛错")
+	if not proxy then
+		Log("把手没建出来：插件多半停用了，/mdauto on 之后再 debug")
+		return
+	end
+	Log("接下来 4 秒把鼠标压在方块上别动")
+	local n = 0
+	local timer
+	timer = C_Timer.NewTicker(0.5, function()
+		n = n + 1
+		Log("%d 落在 %s | 把手 IsMouseOver=%s", n, FocusName(),
+			tostring(proxy.IsMouseOver and proxy:IsMouseOver()))
+		if n >= 8 then
+			timer:Cancel()
+		end
+	end)
+end
+
 local events = CreateFrame("Frame")
 events:RegisterEvent("ADDON_LOADED")
 events:RegisterEvent("PLAYER_ENTERING_WORLD")
@@ -411,11 +630,13 @@ events:SetScript("OnEvent", function(_, event, arg1)
 	elseif not db then
 		return
 	elseif event == "PLAYER_REGEN_DISABLED" then
-		-- 战斗中绝不留一个可点击、可拖动的安全按钮
-		if unlocked then
-			ns.SetUnlocked(false)
+		Stamp("进入战斗")
+		-- 战斗中挪不动安全帧，把手直接收起来
+		if proxy then
+			proxy:Hide()
 		end
 	elseif event == "PLAYER_REGEN_ENABLED" then
+		Stamp("脱离战斗")
 		Flush()
 		if db.enabled then
 			ns.Enable(true)
