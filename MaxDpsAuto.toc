@@ -1,9 +1,13 @@
 ## Title: MaxDpsAuto
-## Version: 1.0.0
+## Version: 1.1.0
 ## Author: XX-PENG
-## Notes: Casts the spell MaxDps is currently recommending from a single key, through Blizzard's secure action button API.
+## Notes: Casts the spell MaxDps is currently recommending from a single key, through Blizzard's secure action button API. Minimap icon opens the settings window.
 ## Dependencies: MaxDps
 ## Interface: 16001
 ## SavedVariables: MaxDpsAutoDB
+## AddonCompartmentFunc: MaxDpsAuto_OnAddonCompartmentClick
+## AddonCompartmentFuncOnEnter: MaxDpsAuto_OnAddonCompartmentEnter
+## AddonCompartmentFuncOnLeave: MaxDpsAuto_OnAddonCompartmentLeave
 
 Core.lua
+Settings.lua
