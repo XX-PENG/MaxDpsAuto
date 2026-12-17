@@ -41,7 +41,7 @@ rm -rf "$OUT"
 mkdir -p "$STAGE"
 
 cd "$ROOT"
-git ls-files | { grep -vE '^(\.gitignore|make-release\.sh|\.github/)' || true; } | while IFS= read -r f; do
+git ls-files | { grep -vE '^(\.gitignore|make-release\.sh|tests/|\.github/)' || true; } | while IFS= read -r f; do
   mkdir -p "$STAGE/$(dirname "$f")"
   cp "$f" "$STAGE/$f"
 done

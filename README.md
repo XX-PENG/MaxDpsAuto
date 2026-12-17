@@ -78,6 +78,21 @@ rsync -a --exclude .git --exclude README.md --exclude .gitignore ./ "/Applicatio
 
 游戏内 `/reload`，然后脱战执行一次 `/mdauto bind <按键>`。
 
+## 测试
+
+`tests/harness.lua` 是游戏外的运行时回归：桩掉 `CreateFrame` / `InCombatLockdown` / `SetOverrideBindingClick` / StdUi，把 `Core.lua`、`Settings.lua` 真跑一遍，重点是战斗锁定期间的受保护调用——战斗中碰 `SetPoint` / `Show` / `EnableMouse` / 绑定会直接 error。
+
+```
+luajit tests/harness.lua
+MDA_TRACE=1 luajit tests/harness.lua   # 顺带打印每一步动作与未预置的 API 桩
+```
+
+跑 `make-release.sh` 前建议先跑它，脚本打包的是 `git ls-files`，测试目录已排除在 zip 之外。
+
+它只验逻辑，验不了暴雪安全环境的真实行为（snippet 在硬件事件里施法、taint 传播、`_forever_` 客户端的 API 差异），所以发版前仍要进游戏脱战试一次 `/mdauto bind`。
+
+用 LuaJIT 而不是 `lua`：脚本依赖 `getfenv` / `setfenv` 和 WoW 的 Lua 5.1 语义，Lua 5.2 起这两个函数已被移除，5.4/5.5 直接跑不起来。
+
 ## 边界
 
 - 仅供个人自用。不重新分发、不打进整合包、不改动 MaxDps 的目录与文件命名。
