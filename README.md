@@ -9,12 +9,26 @@
 
 ## 实现
 
-- 脏代码只写两个属性：`button:SetAttribute("type", "spell")` 和 `button:SetAttribute("spell", spellID)`，脱战建帧后战斗中同样允许改写。
-- 施法由客户端在硬件事件里完成：按键绑定把 click 送进按钮，按钮按当前属性施法。
+- 只写两个属性：`button:SetAttribute("type", "spell")` 和 `button:SetAttribute("spell", spellID)`。
+- 施法由客户端在硬件事件里完成：按键绑定把 click 送进按钮（必须 `RegisterForClicks("AnyUp","AnyDown")`，否则 click 不走安全施法），按钮按当前属性施法。
 - 推荐值来自轮询 `MaxDps.Spell`，它由 `MaxDps:InvokeNextSpell()` 按 `db.global.interval`（默认 0.15s）刷新。不用 `MAXDPS_SPELL_UPDATE`，因为那个事件只在装了 WeakAuras 时才会发出。
 - 按键用 `SetOverrideBindingClick` 绑到按钮，属于覆盖绑定，不写进玩家的按键设置表。
 - 受保护的操作（建帧、`Show`/`Hide`、`SetPoint`、`EnableMouse`、绑定/解绑）统一走 `Defer`：脱战立刻做，战斗中按名字挂起，`PLAYER_REGEN_ENABLED` 时补做，后写的覆盖先写的。
 - `Settings.lua` 复用 MaxDps 自带的 `StdUi`（`## Dependencies: MaxDps` 保证加载顺序），找不到就只剩斜杠命令，不影响施法。
+
+## 现状与边界（2026-12-17 实测）
+
+**战斗中改不了按钮要施放的技能。** 无限服（1.60.1 / Interface 16001）上，战斗锁定期间插件对安全按钮的 `SetAttribute` 一律被丢弃——`type`/`spell` 这类敏感属性不行，普通自定义属性在挂了 `SecureHandler*` 模板的帧上也不行。三条路都测过：
+
+| 做法 | 战斗中写入 | snippet 是否执行 |
+| --- | --- | --- |
+| 普通 `SecureActionButtonTemplate` + 自定义 `state-md` | 写得进 | 没有 handler，不执行 |
+| 加 `SecureHandlerStateTemplate` + `_onstate-md` | 写不进 | —— |
+| 直写 `type` / `spell` | 写不进 | —— |
+
+所以现在的行为是：**脱战时把最后一次推荐挂上按钮，战斗中按这个键就施放那个技能**，推荐变了也不会跟着换。要做到"一个键、战斗中动态换技能"，只有按键注入那类工具，违反暴雪条款、无限服也在封，本仓库不做。
+
+留着的可用价值：起手那一下（脱战挂好的技能）和"少找键"，以及小地图角标 + 设置界面这套外壳。
 
 ## 设置界面
 

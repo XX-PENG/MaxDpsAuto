@@ -365,8 +365,7 @@ eq("minimap icon shows the recommendation",
 
 local secure = find("MaxDpsAutoButton")
 check("secure button created out of combat", secure ~= nil)
-check("attribute handler template present", secure and secure.template:find("SecureHandlerAttributeTemplate") ~= nil, secure and secure.template)
-check("attribute snippet installed", secure and secure.attrs["_onattribute-md-spell"] ~= nil)
+eq("secure template kept", secure and secure.template, "SecureActionButtonTemplate")
 check("secure button registers clicks", secure and secure.clicks and secure.clicks.AnyUp == true)
 
 eq("type armed directly", tostring(secure.attrs["spell"]), "423944")
@@ -457,11 +456,7 @@ MaxDps.Spell = 31884
 tick()
 runAfter()
 eq("polling follows MaxDps", tostring(secure.attrs["spell"]), "31884")
-check("state change leaves a trace", type(db.trace) == "table" and #db.trace >= 1)
-secure.scripts.OnClick(secure, "LeftButton")
-check("click on the button leaves a trace", db.trace[#db.trace]:find("收到按键") ~= nil, db.trace[#db.trace])
-runAfter()
-check("delayed recheck leaves a trace", db.trace[#db.trace]:find("复核") ~= nil, db.trace[#db.trace])
+
 eq("minimap icon follows too", mini.icon.texture, "Interface\\ICONS\\Spell_31884")
 
 slash("bind ctrl-1")
@@ -496,16 +491,16 @@ call("SetPosition in combat defers", function() ns.SetPosition(200, 200) end)
 eq("position remembered", db.x, 200)
 eq("anchor untouched in combat", secure.points[#secure.points][4], 44)
 call("Disable in combat disarms safely", function() ns.Disable() end)
-eq("type cleared immediately", tostring(secure.attrs["type"]), "nil")
+eq("button still armed until regen (combat blocks writes)", tostring(secure.attrs["type"]), "spell")
 eq("still visible in combat (hide is protected)", secure:IsShown(), true)
 combat = false
 fire("PLAYER_REGEN_ENABLED")
 eq("deferred point applied on regen", secure.points[#secure.points][4], 200)
 
 eq("disabled button hidden after regen", secure:IsShown(), false)
+eq("attributes cleared on regen", tostring(secure.attrs["type"]), "nil")
 
-call("debug command runs", function() slash("debug") end)
-check("debug report stored in db", type(db.debug) == "table" and #db.debug >= 3, db.debug and #db.debug)
+
 call("re-enable", function() ns.Enable() end)
 eq("button visible again", secure:IsShown(), true)
 eq("drag handle returns with the button", proxyNow():IsShown(), true)
