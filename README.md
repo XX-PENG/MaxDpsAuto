@@ -54,6 +54,22 @@
 
 ## 安装
 
+### WowUp（推荐）
+
+Release 资产名固定带 `-forever` 后缀，WowUp 的 GitHub provider 认它：
+
+获取插件 → **Install from URL** → 填 `https://github.com/XX-PENG/MaxDpsAuto`。
+
+之后每次发版在「我的插件」里会出现可更新项（版本号就是资产文件名，所以每次必须换名）。发版用仓库里的脚本：
+
+```
+./make-release.sh 1.2.0 '这一版的说明'
+```
+
+它会校验 `MaxDpsAuto.toc` 的 `## Version` 与参数一致、工作区干净且已推送，然后把 `MaxDpsAuto/` 打包到 zip 根（不带 GitHub zipball 的外层目录），再 `gh release create`。
+
+### 手动
+
 仓库根目录就是插件目录（`MaxDpsAuto.toc` 在根上），目标文件夹名由安装命令给出：
 
 ```
